@@ -1,0 +1,254 @@
+# HTTPDNS
+
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；上游 DNS 只由維運者在 `unbound/unbound.conf` 設定。服務以 Docker Compose 部署（`api` + `unbound`），API 直接發佈在 host 的 8000 埠，所有執行期資料放在 `./data`。
+
+> 本專案定義的是自有的 JSON API，不保證與阿里雲、騰訊雲等廠商的 HTTPDNS SDK 或 URL 格式相容。
+>
+> 目前沒有 TLS 終止層，API 以明文 HTTP 提供服務，Bearer token 會以明文傳輸。請只在可信任網路或 VPN 使用，或自行在前面加上 TLS 反向代理。
+
+## 架構
+
+```text
+Client / App SDK
+      │ HTTP :8000（Authorization: Bearer <token>）
+      ▼
+┌─────────────────┐
+│ api (FastAPI)   │  認證、參數驗證、速率限制、DNS 查詢
+└────────┬────────┘
+         ▼
+┌─────────────────┐
+│ unbound         │  快取、ECS 轉發
+└────────┬────────┘
+         ▼
+forward-zone "." → 維運者指定的上游 DNS
+```
+
+- `api`：唯一對外服務，host 8000 映射到容器 8000；提供 `GET /healthz` 與 `GET /v1/resolve`。
+- `unbound`：只監聽 Docker 內網的 53；不發佈到公網。
+- 上游位址與分流規則只在 `unbound/unbound.conf` 設定。
+
+## 快速開始
+
+需要 Docker Engine 與 Docker Compose plugin，不需要網域或 TLS 憑證。
+
+```bash
+# 1) 設定上游（.env 為選用，未設定時使用 compose 預設值）
+cp .env.example .env
+$EDITOR unbound/unbound.conf       # 設定 forward-addr
+
+# 2) 建立並啟動
+docker compose config
+docker compose up -d --build
+docker compose ps
+
+# 3) 建立 API 用戶端；token 只顯示一次
+docker compose exec -T api python -m app.cli add-client --name phone
+
+# 4) 驗證
+curl -sS "http://127.0.0.1:8000/healthz"
+curl -sS "http://127.0.0.1:8000/v1/resolve?host=example.com&type=A" \
+  -H "Authorization: Bearer <token>"
+```
+
+若要改為只允許本機存取，把 `docker-compose.yml` 的 `ports` 改成 `127.0.0.1:8000:8000`，再透過 SSH tunnel 或 VPN 存取。
+
+## 使用 nginx 作為 TLS 入口（選用）
+
+`api` 容器以 root 執行，因此可直接寫入 root-owned 的 `./data/api`，不需要手動 `chown`。若要在前面加上 nginx，最小設定如下（假設 nginx 在 host、憑證路徑請自行替換）：
+
+```nginx
+server {
+    listen 80;
+    server_name hdns.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name hdns.example.com;
+
+    ssl_certificate     /etc/ssl/hdns.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/hdns.example.com/privkey.pem;
+
+    access_log off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+- 使用 host nginx 時，把 Compose 的 `ports` 改成 `127.0.0.1:8000:8000`，避免 8000 仍直接對外；若 nginx 是另一個容器，改用 `proxy_pass http://api:8000;` 並讓它加入同一個 `hdns` network。
+- `X-Forwarded-For` 以 `$remote_addr` 覆寫，避免保留 client 偽造的內容；`Authorization` 預設會轉發。API 目前不使用 `X-Forwarded-For`，ECS 只來自查詢參數 `client_ip`。
+- nginx 若在 CDN 後面，請先設定 `real_ip` 再使用 `$remote_addr`。
+- `access_log off` 是為了維持不記錄 client IP；若需要 access log，請自行遮蔽 IP 與 query。
+- 若只是內網 HTTP 測試，可移除 TLS 與 80 redirect，只保留 `listen 80` 的 proxy 區塊。
+
+## 設定
+
+`.env.example`：
+
+```dotenv
+HDNS_DNS_TIMEOUT=2.0
+HDNS_RATE_LIMIT_PER_MIN=120
+HDNS_TTL_MIN=30
+HDNS_TTL_MAX=3600
+```
+
+- `HDNS_DNS_TIMEOUT`：查詢 Unbound 的逾時秒數。
+- `HDNS_RATE_LIMIT_PER_MIN`：每個 client 每分鐘上限；設為 `0` 表示不限。
+- `HDNS_TTL_MIN`／`HDNS_TTL_MAX`：回傳 TTL 的上下界；應與 `unbound.conf` 的 `cache-min-ttl`／`cache-max-ttl` 一致。
+
+### 上游 DNS
+
+在 `unbound/unbound.conf` 的 `forward-zone` 設定，例如：
+
+```ini
+forward-zone:
+    name: "."
+    forward-addr: 1.1.1.1
+    forward-addr: 1.0.0.1
+```
+
+DoT 寫法：
+
+```ini
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 1.1.1.1@853#cloudflare-dns.com
+    forward-addr: 1.0.0.1@853#cloudflare-dns.com
+```
+
+修改後執行：
+
+```bash
+docker compose run --rm unbound unbound-checkconf
+docker compose restart unbound
+```
+
+上游只能是 IP 位址；客戶端無法透過 API 指定上游。
+
+## API
+
+Base URL：`http://<host>:8000`
+
+### `GET /healthz`
+
+健康檢查，不需 token。回傳 `{"status": "ok"}`。
+
+### `GET /v1/resolve`
+
+需要標頭：
+
+```http
+Authorization: Bearer hdns_...
+```
+
+查詢參數：
+
+| 參數 | 必填 | 說明 |
+|---|---|---|
+| `host` | 是 | 域名；支援 Unicode／punycode，不可為 IP 字面值，長度 ≤ 253 |
+| `type` | 否 | `A`（預設）、`AAAA`、`CNAME`、`TXT`、`MX`、`NS`、`SRV`、`PTR`、`CAA` |
+| `client_ip` | 否 | 使用者端 IP，用於 ECS；未帶時不送 ECS |
+
+成功回應範例：
+
+```json
+{
+  "host": "example.com",
+  "type": "A",
+  "rcode": "NOERROR",
+  "ttl": 300,
+  "ips": ["93.184.216.34"],
+  "records": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "data": "93.184.216.34"
+    }
+  ]
+}
+```
+
+- `rcode` 只會是 `NOERROR` 或 `NXDOMAIN`。
+- `ttl` 由答案的最小 TTL（negative answer 使用 SOA minimum）計算，並夾在 `HDNS_TTL_MIN`～`HDNS_TTL_MAX`。
+- `ips` 只在 `type` 為 `A`／`AAAA` 時包含同型別記錄。
+- `records` 保留完整 answer（含 CNAME）。
+- API 不採用 `X-Forwarded-For`；ECS 只來自查詢參數 `client_ip`。
+
+錯誤格式為 `{"detail": "..."}`：
+
+| HTTP | 情境 |
+|---|---|
+| 400 | `host` 不合法、IP literal、`type` 不支援、`client_ip` 格式錯誤 |
+| 401 | 缺少 Bearer token、token 無效或已停用 |
+| 429 | 超過速率限制，附 `Retry-After: 60` |
+| 502 | Unbound 回 SERVFAIL／REFUSED／FORMERR，或 DNS 查詢失敗 |
+| 503 | `clients.json` 尚未建立或無法解析 |
+| 504 | 查詢 Unbound 逾時 |
+
+## Token 管理
+
+`data/api/clients.json` 只儲存 token 的 SHA-256；明文 token 只在建立或 `rotate` 時輸出一次。
+
+```bash
+docker compose exec -T api python -m app.cli add-client --name phone --note "iPhone"
+docker compose exec -T api python -m app.cli list
+docker compose exec -T api python -m app.cli list --json
+docker compose exec -T api python -m app.cli rotate --name phone
+docker compose exec -T api python -m app.cli disable --name phone
+docker compose exec -T api python -m app.cli enable --name phone
+```
+
+`clients.json` 更新後 api 依檔案 mtime 自動重新載入，不需重啟。若 api 回 `503 token store not initialised`，先執行 `add-client`。
+
+## 資料與備份
+
+```text
+data/
+└── api/clients.json      # token hash（CLI 建立）
+```
+
+- `./data` 是唯一持久化目錄；所有 volume 都是 bind mount，沒有 named volume。
+- `api` 容器以 root 執行，`./data/api` 不需特定 owner；CLI 建立的 `clients.json` 會由 root 擁有（權限 `0600`）。
+- `.env` 與 `data/` 不進 git。
+- 備份：`tar czf "httpdns-data-$(date +%F).tgz" data/`。備份含 token hash，請視同機密保管；備份需以可讀取 `data/` 的權限執行（目前通常為 root）。
+
+## Client 注意事項
+
+- token 放 `Authorization` header，不要放進 URL 或原始碼；使用平台安全儲存。
+- API 目前是明文 HTTP；token 等於密碼，請勿在不可信任網路直接傳送。
+- 依回應的 `ttl` 快取 `ips`；收到 5xx 時 fallback 到系統 DNS 或重試，不要把 5xx 寫入負快取。
+- 連線到解析出的 IP 時，TLS SNI 與 HTTP `Host` 仍須使用原域名。
+- `client_ip` 只用於產生 ECS option，不會讓 DNS 查詢從使用者端網路發出；上游不一定支援 ECS。
+
+## 維運與安全
+
+- 防火牆只開放需要的 TCP 8000；不要開放 53／853，也不要把 `unbound` 的 53 發佈到 host。
+- `unbound.conf` 的 `access-control` 網段必須與 compose 的 subnet（`172.28.0.0/24`）一致。
+- API 沒有 TLS；若需對公網提供服務，請自行加上可信的 TLS 入口（見上方 nginx 範例）。
+- `api` 容器目前以 root 執行（`api/Dockerfile` 未設定 `USER`），這是為了讓部署時可直接寫入 root-owned 的 `./data/api`；請限制 8000 的對外暴露並保護 host 上的 `./data`。
+- Docker 發佈 port 會改寫 iptables，可能繞過 host 防火牆（例如 UFW）；請同時檢查雲端安全群組。
+- 已關閉 uvicorn access log；應用的結構化日誌不含 token 與 client IP。
+- Docker log 以 `json-file` 輪替：每個服務單檔上限 10MB、最多保留 3 檔（約 30MB／服務）；由 Docker 管理，不在 `./data`。
+- 定期更新映像與依賴；更新前先備份 `data/`。
+- 上游設定或 compose 變更後，執行 `docker compose config` 檢查設定。
+
+## 驗證
+
+目前沒有自動化測試。變更後至少確認：
+
+- `docker compose config` 通過
+- `docker compose up -d --build` 後 `api` 與 `unbound` 皆 running，`api` 為 healthy
+- `docker compose port api 8000` 顯示對應的 host 映射，`docker compose port unbound 53` 沒有輸出
+- `docker compose exec -T api id` 顯示 `uid=0(root)`
+- `http://127.0.0.1:8000/healthz` 回 `{"status":"ok"}`
+- 帶 token 查詢回 200；未帶 token 回 401
+- 修改上游後 `docker compose run --rm unbound unbound-checkconf` 通過
