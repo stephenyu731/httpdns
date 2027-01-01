@@ -5,15 +5,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        unbound \
+        ca-certificates \
+        supervisor \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY supervisord.conf /etc/supervisor/supervisord.conf
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", \
-     "--host", "0.0.0.0", \
-     "--port", "8000", \
-     "--no-access-log", \
-     "--no-server-header"]
+CMD ["supervisord", "-n", "-c", "/etc/supervisor/supervisord.conf"]

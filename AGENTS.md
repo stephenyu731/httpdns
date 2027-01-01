@@ -2,13 +2,13 @@
 
 ## 專案
 
-自建 HTTPDNS：以 JSON API 提供 DNS 解析。`GET /v1/resolve` 需要 Bearer token，上游 DNS 只能由維運者在 `unbound/unbound.conf` 設定。部署方式為 Docker Compose：`api`（FastAPI）→ `unbound`；`api` 直接發佈到 host 的 8000 埠，目前沒有 TLS 終止層（明文 HTTP）。`api` 容器目前以 root 執行，以直接寫入 root-owned 的 `./data/api`。
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。`GET /v1/resolve` 需要 Bearer token，上游 DNS 只能由維運者在 `unbound/unbound.conf` 設定。部署方式為 Docker Compose：單一 `api` container（FastAPI + Unbound，以 supervisor 管理），`api` 直接發佈到 host 的 8000 埠，目前沒有 TLS 終止層（明文 HTTP）。`api` container 以 root 執行，以直接寫入 root-owned 的 `./data/api`。
 
 ## 目錄
 
 - `docker-compose.yml`、`.env.example`：部署設定；`.env` 由部署者自行建立，不進 git
-- `unbound/Dockerfile`、`unbound/unbound.conf`：上游、ECS、快取、存取控制
-- `api/Dockerfile`、`api/requirements.txt`、`api/app/`：FastAPI 服務與 token CLI
+- `unbound/unbound.conf`：上游、ECS、快取、存取控制（唯讀掛入 `api` container）
+- `api/Dockerfile`、`api/supervisord.conf`、`api/requirements.txt`、`api/app/`：FastAPI、Unbound 與 token CLI 的單一 image
 - `data/api/clients.json`：token hash，由 CLI 建立
 - `data/` 是唯一執行期資料目錄，不進 git；沒有 named volume
 
@@ -20,7 +20,7 @@ cp .env.example .env
 docker compose config
 docker compose up -d --build
 docker compose ps
-docker compose logs -f --tail=100 api unbound
+docker compose logs -f --tail=100 api
 docker compose port api 8000
 
 # API token 管理（在 api 容器內執行）
@@ -31,8 +31,8 @@ docker compose exec -T api python -m app.cli disable --name phone
 docker compose exec -T api python -m app.cli enable --name phone
 
 # 上游設定
-docker compose run --rm unbound unbound-checkconf
-docker compose restart unbound
+docker compose exec -T api unbound-checkconf
+docker compose restart api
 ```
 
 ## 不變條件
@@ -40,10 +40,12 @@ docker compose restart unbound
 - API 只有 `GET /v1/resolve` 與 `GET /healthz`；不要暴露 `/docs`、`/redoc`、`openapi.json`。
 - Token 只接受 `Authorization: Bearer <token>`；不可放進 query string。`clients.json` 只存 SHA-256，明文 token 只在建立或 rotate 時顯示一次。
 - 上游只能從 `unbound/unbound.conf` 的 `forward-zone` 設定；不要新增 `upstream=`、`dns=` 或 `server=` 參數。
-- 不發布 Unbound 的 53 埠；`access-control` 的網段必須與 compose 的 subnet 一致。
+- 不發布 Unbound 的 53 埠；Unbound 只綁 container 內的 `127.0.0.1:53`，`access-control` 僅允許 loopback（`127.0.0.0/8`）。
+- 不使用包含 Unbound 的獨立 service；Unbound 與 FastAPI 同在 `api` container，由 `supervisord.conf` 管理；`HDNS_UNBOUND_HOST` 固定為 `127.0.0.1`。
 - 持久化資料只放 `./data`；不要改用 named volume。`api` 容器以 root 執行（`api/Dockerfile` 不設 `USER`），`data/api` 不需特定 owner；不要無故加回非 root UID，否則 root-owned `./data/api` 會無法寫入，若改回非 root 需同步處理資料權限與文件。
 - 不記錄 token 或 client IP；不要開啟 uvicorn access log。
-- `api` 與 `unbound` 的 Docker log 使用 `json-file`，`max-size: "10m"`、`max-file: "3"`；不要改成無上限。
+- `api` container 的 Docker log 使用 `json-file`，`max-size: "10m"`、`max-file: "3"`；不要改成無上限。
+- Compose 維持 `no-new-privileges`，不加 `privileged`、Docker socket 或 host network；目前資源上限為 1 CPU／512MB。
 - `HDNS_TTL_MIN`／`HDNS_TTL_MAX` 應與 Unbound 的 `cache-min-ttl`／`cache-max-ttl` 保持一致。
 - `.env`、`data/` 不得 commit；不要把 `.env` 或 `clients.json` 加入版控。
 - 變更環境變數時，同步更新 `docker-compose.yml`、`.env.example` 與 `api/app/config.py`。
@@ -61,6 +63,7 @@ docker compose up -d --build
 docker compose ps
 docker compose port api 8000
 docker compose exec -T api id
+docker compose exec -T api unbound-checkconf
 curl -sS "http://127.0.0.1:8000/healthz"
 curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8000/v1/resolve?host=example.com"
 ```

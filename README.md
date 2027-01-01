@@ -1,6 +1,6 @@
 # HTTPDNS
 
-自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；上游 DNS 只由維運者在 `unbound/unbound.conf` 設定。服務以 Docker Compose 部署（`api` + `unbound`），API 直接發佈在 host 的 8000 埠，所有執行期資料放在 `./data`。
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；上游 DNS 只由維運者在 `unbound/unbound.conf` 設定。服務以 Docker Compose 部署為單一 container（FastAPI + Unbound），API 直接發佈在 host 的 8000 埠，所有執行期資料放在 `./data`。
 
 > 本專案定義的是自有的 JSON API，不保證與阿里雲、騰訊雲等廠商的 HTTPDNS SDK 或 URL 格式相容。
 >
@@ -12,19 +12,22 @@
 Client / App SDK
       │ HTTP :8000（Authorization: Bearer <token>）
       ▼
-┌─────────────────┐
-│ api (FastAPI)   │  認證、參數驗證、速率限制、DNS 查詢
-└────────┬────────┘
-         ▼
-┌─────────────────┐
-│ unbound         │  快取、ECS 轉發
-└────────┬────────┘
-         ▼
+┌────────────────────────────────────┐
+│ api container                      │
+│  ┌──────────────────────────────┐  │
+│  │ FastAPI :8000                │  │  認證、參數驗證、速率限制
+│  └──────────────┬───────────────┘  │
+│                 │ 127.0.0.1:53     │
+│  ┌──────────────▼───────────────┐  │
+│  │ unbound（僅 container loopback）│  │  快取、ECS 轉發
+│  └──────────────┬───────────────┘  │
+└─────────────────┼──────────────────┘
+                  ▼
 forward-zone "." → 維運者指定的上游 DNS
 ```
 
 - `api`：唯一對外服務，host 8000 映射到容器 8000；提供 `GET /healthz` 與 `GET /v1/resolve`。
-- `unbound`：只監聽 Docker 內網的 53；不發佈到公網。
+- `unbound`：與 API 在同一個 container 內，只監聽 `127.0.0.1:53`；不發佈到 host。
 - 上游位址與分流規則只在 `unbound/unbound.conf` 設定。
 
 ## 快速開始
@@ -82,7 +85,7 @@ server {
 }
 ```
 
-- 使用 host nginx 時，把 Compose 的 `ports` 改成 `127.0.0.1:8000:8000`，避免 8000 仍直接對外；若 nginx 是另一個容器，改用 `proxy_pass http://api:8000;` 並讓它加入同一個 `hdns` network。
+- 使用 host nginx 時，把 Compose 的 `ports` 改成 `127.0.0.1:8000:8000`，避免 8000 仍直接對外；若 nginx 是另一個容器，讓它加入同一個 Compose network，並改用 `proxy_pass http://api:8000;`。
 - `X-Forwarded-For` 以 `$remote_addr` 覆寫，避免保留 client 偽造的內容；`Authorization` 預設會轉發。API 目前不使用 `X-Forwarded-For`，ECS 只來自查詢參數 `client_ip`。
 - nginx 若在 CDN 後面，請先設定 `real_ip` 再使用 `$remote_addr`。
 - `access_log off` 是為了維持不記錄 client IP；若需要 access log，請自行遮蔽 IP 與 query。
@@ -127,9 +130,11 @@ forward-zone:
 修改後執行：
 
 ```bash
-docker compose run --rm unbound unbound-checkconf
-docker compose restart unbound
+docker compose exec -T api unbound-checkconf
+docker compose restart api
 ```
+
+`unbound.conf` 以唯讀方式掛載進 container；重新啟動 container 會同時重啟 API 與 Unbound。若要只重啟 Unbound，可在 container 內執行 `supervisorctl restart unbound`。
 
 上游只能是 IP 位址；客戶端無法透過 API 指定上游。
 
@@ -231,13 +236,14 @@ data/
 
 ## 維運與安全
 
-- 防火牆只開放需要的 TCP 8000；不要開放 53／853，也不要把 `unbound` 的 53 發佈到 host。
-- `unbound.conf` 的 `access-control` 網段必須與 compose 的 subnet（`172.28.0.0/24`）一致。
+- 防火牆只開放需要的 TCP 8000；不要開放 53／853，也不要把 Unbound 的 53 發佈到 host。
+- Unbound 只綁 container 內的 `127.0.0.1:53`；`unbound.conf` 的 `access-control` 僅允許 loopback（`127.0.0.0/8`），其餘 refuse。
 - API 沒有 TLS；若需對公網提供服務，請自行加上可信的 TLS 入口（見上方 nginx 範例）。
 - `api` 容器目前以 root 執行（`api/Dockerfile` 未設定 `USER`），這是為了讓部署時可直接寫入 root-owned 的 `./data/api`；請限制 8000 的對外暴露並保護 host 上的 `./data`。
 - Docker 發佈 port 會改寫 iptables，可能繞過 host 防火牆（例如 UFW）；請同時檢查雲端安全群組。
 - 已關閉 uvicorn access log；應用的結構化日誌不含 token 與 client IP。
-- Docker log 以 `json-file` 輪替：每個服務單檔上限 10MB、最多保留 3 檔（約 30MB／服務）；由 Docker 管理，不在 `./data`。
+- Docker log 以 `json-file` 輪替：單檔上限 10MB、最多保留 3 檔（約 30MB）；API 與 Unbound 的 log 都導到同一 container 的 stdout/stderr，由 Docker 管理，不在 `./data`。
+- Compose 已設定 `no-new-privileges`，並限制 container 為 1 CPU／512MB 記憶體；不要加入 `privileged`、Docker socket 或 host network。
 - 定期更新映像與依賴；更新前先備份 `data/`。
 - 上游設定或 compose 變更後，執行 `docker compose config` 檢查設定。
 
@@ -246,9 +252,9 @@ data/
 目前沒有自動化測試。變更後至少確認：
 
 - `docker compose config` 通過
-- `docker compose up -d --build` 後 `api` 與 `unbound` 皆 running，`api` 為 healthy
-- `docker compose port api 8000` 顯示對應的 host 映射，`docker compose port unbound 53` 沒有輸出
+- `docker compose up -d --build` 後只有 `api` 一個服務 running，且為 healthy
+- `docker compose port api 8000` 顯示對應的 host 映射；`docker compose ps` 不會出現 53 的 port 映射
 - `docker compose exec -T api id` 顯示 `uid=0(root)`
 - `http://127.0.0.1:8000/healthz` 回 `{"status":"ok"}`
 - 帶 token 查詢回 200；未帶 token 回 401
-- 修改上游後 `docker compose run --rm unbound unbound-checkconf` 通過
+- 修改上游後 `docker compose exec -T api unbound-checkconf` 通過

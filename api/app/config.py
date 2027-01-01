@@ -4,7 +4,7 @@ from pathlib import Path
 DATA_DIR = Path(os.environ.get("HDNS_DATA_DIR", "/app/data"))
 CLIENTS_FILE = DATA_DIR / "clients.json"
 
-UNBOUND_HOST = os.environ.get("HDNS_UNBOUND_HOST", "unbound")
+UNBOUND_HOST = os.environ.get("HDNS_UNBOUND_HOST", "127.0.0.1")
 UNBOUND_PORT = int(os.environ.get("HDNS_UNBOUND_PORT", "53"))
 DNS_TIMEOUT = float(os.environ.get("HDNS_DNS_TIMEOUT", "2.0"))
 

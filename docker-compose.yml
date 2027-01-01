@@ -2,18 +2,23 @@ services:
   api:
     build: ./api
     restart: unless-stopped
-    depends_on:
-      - unbound
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: "512m"
     ports:
       - "8000:8000"
     environment:
       HDNS_DATA_DIR: /app/data
-      HDNS_UNBOUND_HOST: unbound
+      HDNS_UNBOUND_HOST: 127.0.0.1
       HDNS_UNBOUND_PORT: "53"
       HDNS_DNS_TIMEOUT: ${HDNS_DNS_TIMEOUT:-2.0}
       HDNS_RATE_LIMIT_PER_MIN: ${HDNS_RATE_LIMIT_PER_MIN:-120}
@@ -21,6 +26,7 @@ services:
       HDNS_TTL_MAX: ${HDNS_TTL_MAX:-3600}
     volumes:
       - ./data/api:/app/data
+      - ./unbound/unbound.conf:/etc/unbound/unbound.conf:ro
     healthcheck:
       test:
         - CMD
@@ -31,25 +37,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
-    networks:
-      - hdns
-
-  unbound:
-    build: ./unbound
-    restart: unless-stopped
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    volumes:
-      - ./unbound/unbound.conf:/etc/unbound/unbound.conf:ro
-    networks:
-      - hdns
-
-networks:
-  hdns:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.28.0.0/24
