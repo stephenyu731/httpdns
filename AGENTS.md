@@ -2,7 +2,7 @@
 
 ## 專案
 
-自建 HTTPDNS：以 JSON API 提供 DNS 解析。`GET /v1/resolve` 需要 Bearer token；預設上游 DNS 只能由維運者在 `unbound/unbound.conf` 設定，單次請求可用 `dns=<IP>` 指定其他 DNS server。部署方式為 Docker Compose：單一 `api` container（FastAPI + Unbound，以 supervisor 管理），`api` 直接發佈到 host 的 8000 埠，目前沒有 TLS 終止層（明文 HTTP）。`api` container 以 root 執行，以直接寫入 root-owned 的 `./data/api`。
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。`GET /v1/resolve` 需要 Bearer token；預設上游 DNS 只能由維運者在 `unbound/unbound.conf` 設定，單次請求可用 `dns=<IP>` 指定其他 DNS server。部署方式為 Docker Compose：單一 `api` container（FastAPI + Unbound，以 supervisor 管理），`api` 僅發佈到 host 的 `127.0.0.1:8000`，目前沒有 TLS 終止層（明文 HTTP）。`api` container 以 root 執行，以直接寫入 root-owned 的 `./data/api`。
 
 ## 目錄
 
@@ -42,6 +42,7 @@ docker compose restart api
 - 預設上游只能從 `unbound/unbound.conf` 的 `forward-zone` 設定。`GET /v1/resolve` 的 `dns` 參數只接受 IP literal（IPv4／IPv6），port 固定 53，該次查詢直接送往指定 IP（不經 Unbound cache）；不要讓 `dns` 接受 hostname、port 或 DoT URL，也不要新增 `upstream=`／`server=` 參數。
 - `dns` 參數在 `HDNS_ALLOW_PRIVATE_DNS=0`（預設）時必須拒絕 private／loopback／link-local／multicast／reserved／unspecified IP；只有設為 `1` 才允許內網 DNS。
 - 不發布 Unbound 的 53 埠；Unbound 只綁 container 內的 `127.0.0.1:53`，`access-control` 僅允許 loopback（`127.0.0.0/8`）。
+- API host port 固定為 `127.0.0.1:8000:8000`，不要改成 `0.0.0.0` 直接對外；外部存取走 nginx 或 SSH tunnel／VPN。
 - 不使用包含 Unbound 的獨立 service；Unbound 與 FastAPI 同在 `api` container，由 `supervisord.conf` 管理；`HDNS_UNBOUND_HOST` 固定為 `127.0.0.1`。
 - 持久化資料只放 `./data`；不要改用 named volume。`api` 容器以 root 執行（`api/Dockerfile` 不設 `USER`），`data/api` 不需特定 owner；不要無故加回非 root UID，否則 root-owned `./data/api` 會無法寫入，若改回非 root 需同步處理資料權限與文件。
 - 不記錄 token 或 client IP；不要開啟 uvicorn access log。
@@ -51,7 +52,7 @@ docker compose restart api
 - `.env`、`data/` 不得 commit；不要把 `.env` 或 `clients.json` 加入版控。
 - 變更環境變數時，同步更新 `docker-compose.yml`、`.env.example` 與 `api/app/config.py`。
 - 保持現有錯誤格式 `{"detail": "..."}` 與 HTTP 狀態碼約定（400/401/429/502/503/504）。
-- `api` 直接以明文 HTTP 對外；不要信任 `X-Forwarded-For`，ECS 只使用查詢參數 `client_ip`。不要假設請求經過 TLS 終止層；若日後加入 TLS 入口（README 有 nginx 範例），需同步更新安全邊界與文件。
+- `api` 僅在本機介面提供明文 HTTP；外部需經 nginx 或其他 TLS 入口。不要信任 `X-Forwarded-For`，ECS 只使用查詢參數 `client_ip`。不要假設請求經過 TLS 終止層；若日後加入 TLS 入口（README 有 nginx 範例），需同步更新安全邊界與文件。
 - `HTTPDNS_DOMAIN` 已不再使用；不要重新引入 Caddy。
 
 ## 驗證

@@ -1,6 +1,6 @@
 # HTTPDNS
 
-自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；預設上游 DNS 由維運者在 `unbound/unbound.conf` 設定，單次請求可用 `dns` 參數指定其他 DNS IP。服務以 Docker Compose 部署為單一 container（FastAPI + Unbound），API 直接發佈在 host 的 8000 埠，所有執行期資料放在 `./data`。
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；預設上游 DNS 由維運者在 `unbound/unbound.conf` 設定，單次請求可用 `dns` 參數指定其他 DNS IP。服務以 Docker Compose 部署為單一 container（FastAPI + Unbound），API 僅發佈在 host 的 `127.0.0.1:8000`，所有執行期資料放在 `./data`。
 
 > 本專案定義的是自有的 JSON API，不保證與阿里雲、騰訊雲等廠商的 HTTPDNS SDK 或 URL 格式相容。
 >
@@ -9,8 +9,8 @@
 ## 架構
 
 ```text
-Client / App SDK
-      │ HTTP :8000（Authorization: Bearer <token>）
+Client（本機）或 nginx 反向代理
+      │ HTTP 127.0.0.1:8000（Authorization: Bearer <token>）
       ▼
 ┌────────────────────────────────────┐
 │ api container                      │
@@ -26,7 +26,7 @@ Client / App SDK
 forward-zone "." → 維運者指定的上游 DNS
 ```
 
-- `api`：唯一對外服務，host 8000 映射到容器 8000；提供 `GET /healthz` 與 `GET /v1/resolve`。
+- `api`：唯一服務，host `127.0.0.1:8000` 映射到容器 8000；提供 `GET /healthz` 與 `GET /v1/resolve`。
 - `unbound`：與 API 在同一個 container 內，只監聽 `127.0.0.1:53`；不發佈到 host。
 - 上游位址與分流規則只在 `unbound/unbound.conf` 設定。
 
@@ -53,7 +53,7 @@ curl -sS "http://127.0.0.1:8000/v1/resolve?host=example.com&type=A" \
   -H "Authorization: Bearer <token>"
 ```
 
-若要改為只允許本機存取，把 `docker-compose.yml` 的 `ports` 改成 `127.0.0.1:8000:8000`，再透過 SSH tunnel 或 VPN 存取。
+預設只允許 host 本機存取 `127.0.0.1:8000`；外部 client 需透過 SSH tunnel、VPN，或依下方範例加上 nginx 反向代理。
 
 ## 使用 nginx 作為 TLS 入口（選用）
 
@@ -85,7 +85,7 @@ server {
 }
 ```
 
-- 使用 host nginx 時，把 Compose 的 `ports` 改成 `127.0.0.1:8000:8000`，避免 8000 仍直接對外；若 nginx 是另一個容器，讓它加入同一個 Compose network，並改用 `proxy_pass http://api:8000;`。
+- Compose 預設已把 API 綁在 `127.0.0.1:8000`，host nginx 可直接 `proxy_pass http://127.0.0.1:8000;`；若 nginx 是另一個容器，讓它加入同一個 Compose network，並改用 `proxy_pass http://api:8000;`。
 - `X-Forwarded-For` 以 `$remote_addr` 覆寫，避免保留 client 偽造的內容；`Authorization` 預設會轉發。API 目前不使用 `X-Forwarded-For`，ECS 只來自查詢參數 `client_ip`。
 - nginx 若在 CDN 後面，請先設定 `real_ip` 再使用 `$remote_addr`。
 - `access_log off` 是為了維持不記錄 client IP；若需要 access log，請自行遮蔽 IP 與 query。
@@ -143,7 +143,7 @@ docker compose restart api
 
 ## API
 
-Base URL：`http://<host>:8000`
+Base URL（host 本機）：`http://127.0.0.1:8000`；若經 nginx TLS 入口則為 `https://<domain>`。
 
 ### `GET /healthz`
 
@@ -250,7 +250,7 @@ data/
 
 ## 維運與安全
 
-- 防火牆只開放需要的 TCP 8000；不要開放 53／853，也不要把 Unbound 的 53 發佈到 host。
+- API 預設僅綁 host `127.0.0.1:8000`，不對外開放；外部存取請用 nginx 或 SSH tunnel／VPN。不要開放 53／853，也不要把 Unbound 的 53 發佈到 host。
 - Unbound 只綁 container 內的 `127.0.0.1:53`；`unbound.conf` 的 `access-control` 僅允許 loopback（`127.0.0.0/8`），其餘 refuse。
 - API 沒有 TLS；若需對公網提供服務，請自行加上可信的 TLS 入口（見上方 nginx 範例）。
 - `dns` 參數讓 token 持有者指定查詢目的地；任意公開 IP 可能被用於濫用第三方 DNS 或掃描，請保護 token 並依需求限制 outbound 53。預設不允許 private／loopback／link-local 等位址，只有 `HDNS_ALLOW_PRIVATE_DNS=1` 才開放內網 DNS。
@@ -268,7 +268,7 @@ data/
 
 - `docker compose config` 通過
 - `docker compose up -d --build` 後只有 `api` 一個服務 running，且為 healthy
-- `docker compose port api 8000` 顯示對應的 host 映射；`docker compose ps` 不會出現 53 的 port 映射
+- `docker compose port api 8000` 顯示 `127.0.0.1:8000`；`docker compose ps` 不會出現 53 的 port 映射
 - `docker compose exec -T api id` 顯示 `uid=0(root)`
 - `http://127.0.0.1:8000/healthz` 回 `{"status":"ok"}`
 - 帶 token 查詢回 200；未帶 token 回 401
