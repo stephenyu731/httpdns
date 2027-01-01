@@ -24,6 +24,7 @@ services:
       HDNS_RATE_LIMIT_PER_MIN: ${HDNS_RATE_LIMIT_PER_MIN:-120}
       HDNS_TTL_MIN: ${HDNS_TTL_MIN:-30}
       HDNS_TTL_MAX: ${HDNS_TTL_MAX:-3600}
+      HDNS_ALLOW_PRIVATE_DNS: ${HDNS_ALLOW_PRIVATE_DNS:-0}
     volumes:
       - ./data/api:/app/data
       - ./unbound/unbound.conf:/etc/unbound/unbound.conf:ro

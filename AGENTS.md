@@ -2,7 +2,7 @@
 
 ## 專案
 
-自建 HTTPDNS：以 JSON API 提供 DNS 解析。`GET /v1/resolve` 需要 Bearer token，上游 DNS 只能由維運者在 `unbound/unbound.conf` 設定。部署方式為 Docker Compose：單一 `api` container（FastAPI + Unbound，以 supervisor 管理），`api` 直接發佈到 host 的 8000 埠，目前沒有 TLS 終止層（明文 HTTP）。`api` container 以 root 執行，以直接寫入 root-owned 的 `./data/api`。
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。`GET /v1/resolve` 需要 Bearer token；預設上游 DNS 只能由維運者在 `unbound/unbound.conf` 設定，單次請求可用 `dns=<IP>` 指定其他 DNS server。部署方式為 Docker Compose：單一 `api` container（FastAPI + Unbound，以 supervisor 管理），`api` 直接發佈到 host 的 8000 埠，目前沒有 TLS 終止層（明文 HTTP）。`api` container 以 root 執行，以直接寫入 root-owned 的 `./data/api`。
 
 ## 目錄
 
@@ -39,7 +39,8 @@ docker compose restart api
 
 - API 只有 `GET /v1/resolve` 與 `GET /healthz`；不要暴露 `/docs`、`/redoc`、`openapi.json`。
 - Token 只接受 `Authorization: Bearer <token>`；不可放進 query string。`clients.json` 只存 SHA-256，明文 token 只在建立或 rotate 時顯示一次。
-- 上游只能從 `unbound/unbound.conf` 的 `forward-zone` 設定；不要新增 `upstream=`、`dns=` 或 `server=` 參數。
+- 預設上游只能從 `unbound/unbound.conf` 的 `forward-zone` 設定。`GET /v1/resolve` 的 `dns` 參數只接受 IP literal（IPv4／IPv6），port 固定 53，該次查詢直接送往指定 IP（不經 Unbound cache）；不要讓 `dns` 接受 hostname、port 或 DoT URL，也不要新增 `upstream=`／`server=` 參數。
+- `dns` 參數在 `HDNS_ALLOW_PRIVATE_DNS=0`（預設）時必須拒絕 private／loopback／link-local／multicast／reserved／unspecified IP；只有設為 `1` 才允許內網 DNS。
 - 不發布 Unbound 的 53 埠；Unbound 只綁 container 內的 `127.0.0.1:53`，`access-control` 僅允許 loopback（`127.0.0.0/8`）。
 - 不使用包含 Unbound 的獨立 service；Unbound 與 FastAPI 同在 `api` container，由 `supervisord.conf` 管理；`HDNS_UNBOUND_HOST` 固定為 `127.0.0.1`。
 - 持久化資料只放 `./data`；不要改用 named volume。`api` 容器以 root 執行（`api/Dockerfile` 不設 `USER`），`data/api` 不需特定 owner；不要無故加回非 root UID，否則 root-owned `./data/api` 會無法寫入，若改回非 root 需同步處理資料權限與文件。
@@ -66,6 +67,10 @@ docker compose exec -T api id
 docker compose exec -T api unbound-checkconf
 curl -sS "http://127.0.0.1:8000/healthz"
 curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8000/v1/resolve?host=example.com"
+curl -sS "http://127.0.0.1:8000/v1/resolve?host=example.com&dns=8.8.8.8" \
+  -H "Authorization: Bearer <token>"
+curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8000/v1/resolve?host=example.com&dns=10.0.0.53" \
+  -H "Authorization: Bearer <token>"
 ```
 
 `api` 目錄在 Windows 或沒有 Docker/Python 的環境無法完整驗證；不要在未實際執行的情況下宣稱已通過建置或部署測試。

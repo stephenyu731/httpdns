@@ -58,6 +58,32 @@ def normalize_client_ip(value: str | None) -> str | None:
         raise ValueError("invalid client_ip") from exc
 
 
+def normalize_dns_server(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError as exc:
+        raise ValueError("invalid dns server") from exc
+
+    if not config.ALLOW_PRIVATE_DNS:
+        check = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
+        if check is None:
+            check = address
+        if (
+            not check.is_global
+            or check.is_private
+            or check.is_loopback
+            or check.is_link_local
+            or check.is_multicast
+            or check.is_reserved
+            or check.is_unspecified
+        ):
+            raise ValueError("dns server not allowed")
+
+    return str(address)
+
+
 def _make_query(qname: str, rdtype: str, client_ip: str | None):
     options = []
     if client_ip:
@@ -66,26 +92,37 @@ def _make_query(qname: str, rdtype: str, client_ip: str | None):
     return dns.message.make_query(qname, rdtype, use_edns=0, options=options)
 
 
-def lookup(qname: str, rdtype: str, client_ip: str | None) -> LookupResult:
+def lookup(
+    qname: str,
+    rdtype: str,
+    client_ip: str | None,
+    dns_server: str | None = None,
+) -> LookupResult:
     query = _make_query(qname, rdtype, client_ip)
+    if dns_server:
+        target_host = dns_server
+        target_port = 53
+    else:
+        target_host = config.UNBOUND_HOST
+        target_port = config.UNBOUND_PORT
 
     try:
         response = dns.query.udp(
             query,
-            config.UNBOUND_HOST,
-            port=config.UNBOUND_PORT,
+            target_host,
+            port=target_port,
             timeout=config.DNS_TIMEOUT,
         )
         if response.flags & dns.flags.TC:
             response = dns.query.tcp(
                 query,
-                config.UNBOUND_HOST,
-                port=config.UNBOUND_PORT,
+                target_host,
+                port=target_port,
                 timeout=config.DNS_TIMEOUT,
             )
     except dns.exception.Timeout as exc:
         raise TimeoutError("dns query timed out") from exc
-    except dns.exception.DNSException as exc:
+    except (dns.exception.DNSException, OSError) as exc:
         raise RuntimeError(str(exc)) from exc
 
     records: list[dict] = []

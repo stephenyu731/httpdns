@@ -7,7 +7,13 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
 from . import config
 from .auth import require_client
-from .dns_lookup import LookupResult, lookup, normalize_client_ip, normalize_host
+from .dns_lookup import (
+    LookupResult,
+    lookup,
+    normalize_client_ip,
+    normalize_dns_server,
+    normalize_host,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,6 +65,7 @@ def resolve(
     host: str = Query(..., max_length=253),
     qtype: str = Query("A", alias="type", max_length=8),
     client_ip: str | None = Query(None, max_length=45),
+    dns: str | None = Query(None, max_length=45),
     client: dict = Depends(require_client),
 ):
     started = time.monotonic()
@@ -71,35 +78,38 @@ def resolve(
     try:
         qname = normalize_host(host)
         src_ip = normalize_client_ip(client_ip)
+        dns_server = normalize_dns_server(dns)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    dns_label = dns_server or "default"
+
     try:
-        result: LookupResult = lookup(qname, rdtype, src_ip)
+        result: LookupResult = lookup(qname, rdtype, src_ip, dns_server)
     except TimeoutError:
         log.warning(
-            "upstream timeout client=%s host=%s type=%s",
-            client["name"], qname, rdtype,
+            "upstream timeout client=%s host=%s type=%s dns=%s",
+            client["name"], qname, rdtype, dns_label,
         )
         raise HTTPException(status_code=504, detail="upstream timeout")
     except RuntimeError:
         log.exception(
-            "upstream error client=%s host=%s type=%s",
-            client["name"], qname, rdtype,
+            "upstream error client=%s host=%s type=%s dns=%s",
+            client["name"], qname, rdtype, dns_label,
         )
         raise HTTPException(status_code=502, detail="upstream failure")
 
     if result.rcode not in ("NOERROR", "NXDOMAIN"):
         log.error(
-            "upstream rcode=%s client=%s host=%s",
-            result.rcode, client["name"], qname,
+            "upstream rcode=%s client=%s host=%s dns=%s",
+            result.rcode, client["name"], qname, dns_label,
         )
         raise HTTPException(status_code=502, detail="upstream failure")
 
     elapsed_ms = round((time.monotonic() - started) * 1000, 1)
     log.info(
-        "resolve client=%s host=%s type=%s rcode=%s ttl=%s ips=%d ecs=%s ms=%s",
-        client["name"], qname, rdtype, result.rcode, result.ttl,
+        "resolve client=%s host=%s type=%s dns=%s rcode=%s ttl=%s ips=%d ecs=%s ms=%s",
+        client["name"], qname, rdtype, dns_label, result.rcode, result.ttl,
         len(result.ips), bool(src_ip), elapsed_ms,
     )
 

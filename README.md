@@ -1,6 +1,6 @@
 # HTTPDNS
 
-自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；上游 DNS 只由維運者在 `unbound/unbound.conf` 設定。服務以 Docker Compose 部署為單一 container（FastAPI + Unbound），API 直接發佈在 host 的 8000 埠，所有執行期資料放在 `./data`。
+自建 HTTPDNS：以 JSON API 提供 DNS 解析。API 需要 Bearer token 認證；預設上游 DNS 由維運者在 `unbound/unbound.conf` 設定，單次請求可用 `dns` 參數指定其他 DNS IP。服務以 Docker Compose 部署為單一 container（FastAPI + Unbound），API 直接發佈在 host 的 8000 埠，所有執行期資料放在 `./data`。
 
 > 本專案定義的是自有的 JSON API，不保證與阿里雲、騰訊雲等廠商的 HTTPDNS SDK 或 URL 格式相容。
 >
@@ -100,11 +100,14 @@ HDNS_DNS_TIMEOUT=2.0
 HDNS_RATE_LIMIT_PER_MIN=120
 HDNS_TTL_MIN=30
 HDNS_TTL_MAX=3600
+# 是否允許 API 的 dns 參數指定內網／loopback IP（0=否，1=是）
+HDNS_ALLOW_PRIVATE_DNS=0
 ```
 
-- `HDNS_DNS_TIMEOUT`：查詢 Unbound 的逾時秒數。
+- `HDNS_DNS_TIMEOUT`：查詢 DNS 上游的逾時秒數。
 - `HDNS_RATE_LIMIT_PER_MIN`：每個 client 每分鐘上限；設為 `0` 表示不限。
 - `HDNS_TTL_MIN`／`HDNS_TTL_MAX`：回傳 TTL 的上下界；應與 `unbound.conf` 的 `cache-min-ttl`／`cache-max-ttl` 一致。
+- `HDNS_ALLOW_PRIVATE_DNS`：`0` 時拒絕 `dns` 參數指定 private／loopback／link-local／multicast／reserved IP；設為 `1` 才允許（可用於內網 DNS）。
 
 ### 上游 DNS
 
@@ -136,7 +139,7 @@ docker compose restart api
 
 `unbound.conf` 以唯讀方式掛載進 container；重新啟動 container 會同時重啟 API 與 Unbound。若要只重啟 Unbound，可在 container 內執行 `supervisorctl restart unbound`。
 
-上游只能是 IP 位址；客戶端無法透過 API 指定上游。
+`unbound.conf` 的 `forward-addr` 只能是 IP 位址。未帶 `dns` 參數時，所有查詢都走這裡指定的預設上游並使用 Unbound cache；帶 `dns=<IP>` 時，該次查詢直接送往指定的 DNS IP（port 53），不經過 Unbound 的 forward-zone 或 cache。詳見下方 API 章節。
 
 ## API
 
@@ -161,6 +164,16 @@ Authorization: Bearer hdns_...
 | `host` | 是 | 域名；支援 Unicode／punycode，不可為 IP 字面值，長度 ≤ 253 |
 | `type` | 否 | `A`（預設）、`AAAA`、`CNAME`、`TXT`、`MX`、`NS`、`SRV`、`PTR`、`CAA` |
 | `client_ip` | 否 | 使用者端 IP，用於 ECS；未帶時不送 ECS |
+| `dns` | 否 | 指定查詢的 DNS server IP（IPv4／IPv6 literal，port 固定 53）；未帶時走 Unbound 預設上游。非公開 IP 預設拒絕，需 `HDNS_ALLOW_PRIVATE_DNS=1` |
+
+指定上游範例：
+
+```bash
+curl -sS "http://127.0.0.1:8000/v1/resolve?host=example.com&type=A&dns=8.8.8.8" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+指定 `dns` 時，該次查詢直接送往指定 IP，**不經過 Unbound cache**，但仍套用 ECS option（若有 `client_ip`）與 TTL 上下限。`dns` 不接受 hostname、`ip:port` 或 DoT URL。
 
 成功回應範例：
 
@@ -192,12 +205,12 @@ Authorization: Bearer hdns_...
 
 | HTTP | 情境 |
 |---|---|
-| 400 | `host` 不合法、IP literal、`type` 不支援、`client_ip` 格式錯誤 |
+| 400 | `host` 不合法、IP literal、`type` 不支援、`client_ip` 格式錯誤、`dns` 不是 IP literal（`invalid dns server`）或為不允許的 IP（`dns server not allowed`） |
 | 401 | 缺少 Bearer token、token 無效或已停用 |
 | 429 | 超過速率限制，附 `Retry-After: 60` |
-| 502 | Unbound 回 SERVFAIL／REFUSED／FORMERR，或 DNS 查詢失敗 |
+| 502 | 上游回 SERVFAIL／REFUSED／FORMERR，或 DNS 查詢失敗 |
 | 503 | `clients.json` 尚未建立或無法解析 |
-| 504 | 查詢 Unbound 逾時 |
+| 504 | 查詢 DNS 上游逾時 |
 
 ## Token 管理
 
@@ -231,6 +244,7 @@ data/
 - token 放 `Authorization` header，不要放進 URL 或原始碼；使用平台安全儲存。
 - API 目前是明文 HTTP；token 等於密碼，請勿在不可信任網路直接傳送。
 - 依回應的 `ttl` 快取 `ips`；收到 5xx 時 fallback 到系統 DNS 或重試，不要把 5xx 寫入負快取。
+- 若 request 使用 `dns` 參數，client 端 cache key 必須包含該值（例如 `(host, type, dns)`），避免把不同上游的結果混用。
 - 連線到解析出的 IP 時，TLS SNI 與 HTTP `Host` 仍須使用原域名。
 - `client_ip` 只用於產生 ECS option，不會讓 DNS 查詢從使用者端網路發出；上游不一定支援 ECS。
 
@@ -239,6 +253,7 @@ data/
 - 防火牆只開放需要的 TCP 8000；不要開放 53／853，也不要把 Unbound 的 53 發佈到 host。
 - Unbound 只綁 container 內的 `127.0.0.1:53`；`unbound.conf` 的 `access-control` 僅允許 loopback（`127.0.0.0/8`），其餘 refuse。
 - API 沒有 TLS；若需對公網提供服務，請自行加上可信的 TLS 入口（見上方 nginx 範例）。
+- `dns` 參數讓 token 持有者指定查詢目的地；任意公開 IP 可能被用於濫用第三方 DNS 或掃描，請保護 token 並依需求限制 outbound 53。預設不允許 private／loopback／link-local 等位址，只有 `HDNS_ALLOW_PRIVATE_DNS=1` 才開放內網 DNS。
 - `api` 容器目前以 root 執行（`api/Dockerfile` 未設定 `USER`），這是為了讓部署時可直接寫入 root-owned 的 `./data/api`；請限制 8000 的對外暴露並保護 host 上的 `./data`。
 - Docker 發佈 port 會改寫 iptables，可能繞過 host 防火牆（例如 UFW）；請同時檢查雲端安全群組。
 - 已關閉 uvicorn access log；應用的結構化日誌不含 token 與 client IP。
@@ -257,4 +272,5 @@ data/
 - `docker compose exec -T api id` 顯示 `uid=0(root)`
 - `http://127.0.0.1:8000/healthz` 回 `{"status":"ok"}`
 - 帶 token 查詢回 200；未帶 token 回 401
+- 帶 `dns=8.8.8.8` 查詢回 200；`dns=not-an-ip` 回 400；預設 `dns=10.0.0.53` 回 400
 - 修改上游後 `docker compose exec -T api unbound-checkconf` 通過
