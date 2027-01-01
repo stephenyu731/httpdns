@@ -96,7 +96,7 @@ server {
 `.env.example`：
 
 ```dotenv
-HDNS_DNS_TIMEOUT=2.0
+HDNS_DNS_TIMEOUT=5.0
 HDNS_RATE_LIMIT_PER_MIN=120
 HDNS_TTL_MIN=30
 HDNS_TTL_MAX=3600
@@ -104,7 +104,7 @@ HDNS_TTL_MAX=3600
 HDNS_ALLOW_PRIVATE_DNS=0
 ```
 
-- `HDNS_DNS_TIMEOUT`：查詢 DNS 上游的逾時秒數。
+- `HDNS_DNS_TIMEOUT`：查詢 DNS 上游的逾時秒數，預設 `5.0`；可在 `.env` 覆寫，修改後執行 `docker compose up -d` 重建 container 才會生效。UDP 與 TC 後的 TCP fallback 各自套用此 timeout，最壞情況約為兩倍。
 - `HDNS_RATE_LIMIT_PER_MIN`：每個 client 每分鐘上限；設為 `0` 表示不限。
 - `HDNS_TTL_MIN`／`HDNS_TTL_MAX`：回傳 TTL 的上下界；應與 `unbound.conf` 的 `cache-min-ttl`／`cache-max-ttl` 一致。
 - `HDNS_ALLOW_PRIVATE_DNS`：`0` 時拒絕 `dns` 參數指定 private／loopback／link-local／multicast／reserved IP；設為 `1` 才允許（可用於內網 DNS）。

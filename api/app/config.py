@@ -6,7 +6,7 @@ CLIENTS_FILE = DATA_DIR / "clients.json"
 
 UNBOUND_HOST = os.environ.get("HDNS_UNBOUND_HOST", "127.0.0.1")
 UNBOUND_PORT = int(os.environ.get("HDNS_UNBOUND_PORT", "53"))
-DNS_TIMEOUT = float(os.environ.get("HDNS_DNS_TIMEOUT", "2.0"))
+DNS_TIMEOUT = float(os.environ.get("HDNS_DNS_TIMEOUT", "5.0"))
 
 RATE_LIMIT_PER_MIN = int(os.environ.get("HDNS_RATE_LIMIT_PER_MIN", "120"))
 TTL_MIN = int(os.environ.get("HDNS_TTL_MIN", "30"))
